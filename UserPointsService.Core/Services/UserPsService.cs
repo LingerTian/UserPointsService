@@ -1,4 +1,7 @@
 ﻿using System.Text.Json;
+using System.Threading.Tasks.Dataflow;
+using Polly;
+using Polly.Retry;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using UserPointsService.Core.Models;
@@ -19,18 +22,61 @@ namespace UserPointsService.Core.Services
         private readonly ILogger<UserPsService> _logger;
         private readonly CacheOptions _cacheOptions;
 
-        // 静态缓存，可能内存泄漏
-        private static readonly Dictionary<string, UserPoints> _staticPointsCache = new Dictionary<string, UserPoints>();
+        // 静态缓存，使用WeakReference避免内存泄漏
+        private static readonly Dictionary<string, WeakReference<UserPoints>> _staticPointsCache = new Dictionary<string, WeakReference<UserPoints>>();
         private static readonly object _cacheLock = new object();
         private static int _cacheHits = 0;
         private static int _cacheMisses = 0;
 
-        // 事件订阅，可能内存泄漏
-        public event EventHandler<PointsUpdatedEventArgs>? PointsUpdated;
-        public event EventHandler<PointsExpiredEventArgs>? PointsExpired;
+        // 事件订阅，使用弱引用字典避免内存泄漏
+        private readonly Dictionary<Delegate, WeakReference<Delegate>> _pointsUpdatedSubscribers = new Dictionary<Delegate, WeakReference<Delegate>>();
+        private readonly Dictionary<Delegate, WeakReference<Delegate>> _pointsExpiredSubscribers = new Dictionary<Delegate, WeakReference<Delegate>>();
+        private readonly object _eventLock = new object();
+
+        public event EventHandler<PointsUpdatedEventArgs>? PointsUpdated
+        {
+            add
+            {
+                if (value == null) return;
+                lock (_eventLock)
+                {
+                    _pointsUpdatedSubscribers[value] = new WeakReference<Delegate>(value);
+                }
+            }
+            remove
+            {
+                if (value == null) return;
+                lock (_eventLock)
+                {
+                    _pointsUpdatedSubscribers.Remove(value);
+                }
+            }
+        }
+
+        public event EventHandler<PointsExpiredEventArgs>? PointsExpired
+        {
+            add
+            {
+                if (value == null) return;
+                lock (_eventLock)
+                {
+                    _pointsExpiredSubscribers[value] = new WeakReference<Delegate>(value);
+                }
+            }
+            remove
+            {
+                if (value == null) return;
+                lock (_eventLock)
+                {
+                    _pointsExpiredSubscribers.Remove(value);
+                }
+            }
+        }
 
         private bool _disposed = false;
         private readonly Timer? _cleanupTimer;
+        private readonly Policy _retryPolicy;
+        private readonly SemaphoreSlim _batchSemaphore = new SemaphoreSlim(10); // 限制批量操作并发度
 
         public UserPsService(
             IPointsCalculator pointsCalculator,
@@ -51,113 +97,131 @@ namespace UserPointsService.Core.Services
             // 设置定时清理任务
             _cleanupTimer = new Timer(CleanupExpiredPoints, null,
                 TimeSpan.Zero, _cacheOptions.CleanupInterval);
+
+            // 配置重试策略：最多重试3次，每次重试间隔指数增加
+            _retryPolicy = Policy
+                .Handle<HttpRequestException>()
+                .Or<TimeoutException>()
+                .Or<RepositoryException>()
+                .WaitAndRetry(
+                    retryCount: 3,
+                    sleepDurationProvider: retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)),
+                    onRetry: (exception, timespan, retryAttempt, context) =>
+                    {
+                        _logger.LogWarning(exception, "Retry {RetryAttempt} for operation {OperationKey} after {Delay}ms",
+                            retryAttempt, context.OperationKey, timespan.TotalMilliseconds);
+                    });
         }
 
         /// <summary>
-        /// 为用户添加积分 - 包含多个运行时异常问题
+        /// 为用户添加积分
         /// </summary>
         public async Task<AddPointsResult> AddPointsAsync(string userId, PointsRequest request)
         {
-            
-            if (userId == null)
-                throw new ArgumentNullException(nameof(userId));
+            if (string.IsNullOrEmpty(userId))
+                throw new ArgumentNullException(nameof(userId), "User ID cannot be null or empty");
 
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
 
+            if (string.IsNullOrEmpty(request.ActionType))
+                throw new ArgumentException("ActionType cannot be null or empty", nameof(request.ActionType));
+
+            if (request.Amount <= 0)
+                throw new ArgumentException("Amount must be greater than 0", nameof(request.Amount));
+
             try
             {
-                _logger.LogInformation("Adding points for user {UserId}, action: {ActionType}",
-                    userId, request.ActionType);
-
-                // 外部服务调用 - 网络超时和重试
-                var user = await _userRepository.GetUserAsync(userId);
-
-                
-                if (user == null)
+                return await _retryPolicy.ExecuteAsync(async (context) =>
                 {
-                    _logger.LogWarning("User not found: {UserId}", userId);
-                    return new AddPointsResult { Success = false, Error = "User not found" };
-                }
+                    context["OperationKey"] = $"AddPoints_{userId}_{request.ActionType}";
+                    _logger.LogInformation("Adding points for user {UserId}, action: {ActionType}",
+                        userId, request.ActionType);
 
-                if (!user.IsActive)
-                {
-                    _logger.LogWarning("User is inactive: {UserId}", userId);
-                    return new AddPointsResult { Success = false, Error = "User account is inactive" };
-                }
+                    // 外部服务调用 - 网络超时和重试
+                    var user = await _userRepository.GetUserAsync(userId);
 
-                //异步操作中的异常处理
-                var pointsToAdd = await _pointsCalculator.CalculatePointsAsync(request);
+                    if (user == null)
+                    {
+                        _logger.LogWarning("User not found: {UserId}", userId);
+                        return new AddPointsResult { Success = false, Error = "User not found" };
+                    }
 
-                if (pointsToAdd <= 0)
-                {
-                    _logger.LogWarning("Invalid points calculated: {Points} for user {UserId}", pointsToAdd, userId);
-                    return new AddPointsResult { Success = false, Error = "Invalid points amount" };
-                }
+                    if (!user.IsActive)
+                    {
+                        _logger.LogWarning("User is inactive: {UserId}", userId);
+                        return new AddPointsResult { Success = false, Error = "User account is inactive" };
+                    }
 
-                var newBalance = user.CurrentPoints + pointsToAdd;
+                    //异步操作中的异常处理
+                    var pointsToAdd = await _pointsCalculator.CalculatePointsAsync(request);
 
-                // 更新用户积分
-                var updateSuccess = await UpdateUserPointsAsync(userId, newBalance);
-                if (!updateSuccess)
-                {
-                    _logger.LogError("Failed to update points for user {UserId}", userId);
-                    return new AddPointsResult { Success = false, Error = "Failed to update user points" };
-                }
+                    if (pointsToAdd <= 0)
+                    {
+                        _logger.LogWarning("Invalid points calculated: {Points} for user {UserId}", pointsToAdd, userId);
+                        return new AddPointsResult { Success = false, Error = "Invalid points amount" };
+                    }
 
-                // 添加到缓存
-                var userPoints = new UserPoints
-                {
-                    UserId = userId,
-                    Points = newBalance,
-                    UpdatedAt = DateTime.UtcNow,
-                    ExpiresAt = DateTime.UtcNow.Add(_cacheOptions.DefaultExpiry)
-                };
+                    var newBalance = user.CurrentPoints + pointsToAdd;
 
-                lock (_cacheLock)
-                {
-                    _staticPointsCache[userId] = userPoints;
-                }
+                    // 更新用户积分
+                    var updateSuccess = await UpdateUserPointsAsync(userId, newBalance);
+                    if (!updateSuccess)
+                    {
+                        _logger.LogError("Failed to update points for user {UserId}", userId);
+                        return new AddPointsResult { Success = false, Error = "Failed to update user points" };
+                    }
 
-                // 触发事件
-                OnPointsUpdated(new PointsUpdatedEventArgs
-                {
-                    UserId = userId,
-                    NewBalance = newBalance,
-                    PointsAdded = pointsToAdd,
-                    Reason = request.ActionType
+                    // 添加到缓存
+                    var userPoints = new UserPoints
+                    {
+                        UserId = userId,
+                        Points = newBalance,
+                        UpdatedAt = DateTime.UtcNow,
+                        ExpiresAt = DateTime.UtcNow.Add(_cacheOptions.DefaultExpiry)
+                    };
+
+                    lock (_cacheLock)
+                    {
+                        _staticPointsCache[userId] = new WeakReference<UserPoints>(userPoints);
+                    }
+
+                    // 触发事件
+                    OnPointsUpdated(new PointsUpdatedEventArgs
+                    {
+                        UserId = userId,
+                        NewBalance = newBalance,
+                        PointsAdded = pointsToAdd,
+                        Reason = request.ActionType
+                    });
+
+                    _logger.LogInformation("Successfully added {Points} points to user {UserId}, new balance: {NewBalance}",
+                        pointsToAdd, userId, newBalance);
+
+                    return new AddPointsResult
+                    {
+                        Success = true,
+                        NewBalance = newBalance,
+                        ProcessedAt = DateTime.UtcNow
+                    };
                 });
-
-                _logger.LogInformation("Successfully added {Points} points to user {UserId}, new balance: {NewBalance}",
-                    pointsToAdd, userId, newBalance);
-
-                // 资源清理问题
-                return new AddPointsResult
-                {
-                    Success = true,
-                    NewBalance = newBalance,
-                    ProcessedAt = DateTime.UtcNow
-                };
-            }
-            catch (HttpRequestException ex) when (ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase))
-            {
-                // 需要重试机制
-                _logger.LogWarning(ex, "Timeout while adding points for user {UserId}", userId);
-                return new AddPointsResult { Success = false, Error = "Service timeout, please try again" };
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to add points for user {UserId}", userId);
-                return new AddPointsResult { Success = false, Error = ex.Message };
+                return new AddPointsResult { Success = false, Error = "An unexpected error occurred. Please try again later." };
             }
         }
 
         /// <summary>
-        /// 批量添加积分 - 并发问题
+        /// 批量添加积分
         /// </summary>
         public async Task<BatchAddPointsResult> BatchAddPointsAsync(List<PointsAssignment> assignments)
         {
-            if (assignments == null || !assignments.Any())
+            if (assignments == null)
+                throw new ArgumentNullException(nameof(assignments));
+
+            if (!assignments.Any())
             {
                 return new BatchAddPointsResult
                 {
@@ -170,26 +234,81 @@ namespace UserPointsService.Core.Services
             }
 
             var results = new List<AddPointsResult>();
-            var tasks = new List<Task<AddPointsResult>>();
+            var tasks = new List<Task>();
 
-            //并发控制缺失
+            // 使用SemaphoreSlim限制并发度
             foreach (var assignment in assignments)
             {
-                if (assignment?.Request == null || string.IsNullOrEmpty(assignment.UserId))
+                if (assignment == null)
                 {
                     results.Add(new AddPointsResult
                     {
                         Success = false,
-                        Error = "Invalid assignment"
+                        Error = "Assignment cannot be null"
                     });
                     continue;
                 }
 
-                tasks.Add(AddPointsAsync(assignment.UserId, assignment.Request));
+                if (string.IsNullOrEmpty(assignment.UserId))
+                {
+                    results.Add(new AddPointsResult
+                    {
+                        Success = false,
+                        Error = "UserId cannot be null or empty in assignment"
+                    });
+                    continue;
+                }
+
+                if (assignment.Request == null)
+                {
+                    results.Add(new AddPointsResult
+                    {
+                        Success = false,
+                        Error = "Request cannot be null in assignment"
+                    });
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(assignment.Request.ActionType))
+                {
+                    results.Add(new AddPointsResult
+                    {
+                        Success = false,
+                        Error = "ActionType cannot be null or empty in assignment request"
+                    });
+                    continue;
+                }
+
+                if (assignment.Request.Amount <= 0)
+                {
+                    results.Add(new AddPointsResult
+                    {
+                        Success = false,
+                        Error = "Amount must be greater than 0 in assignment request"
+                    });
+                    continue;
+                }
+
+                var localAssignment = assignment; // 避免闭包捕获问题
+                tasks.Add(Task.Run(async () =>
+                {
+                    await _batchSemaphore.WaitAsync();
+                    try
+                    {
+                        var result = await AddPointsAsync(localAssignment.UserId, localAssignment.Request);
+                        lock (results)
+                        {
+                            results.Add(result);
+                        }
+                    }
+                    finally
+                    {
+                        _batchSemaphore.Release();
+                    }
+                }));
             }
 
-            var completedTasks = await Task.WhenAll(tasks);
-            results.AddRange(completedTasks);
+            await Task.WhenAll(tasks);
 
             return new BatchAddPointsResult
             {
@@ -199,7 +318,7 @@ namespace UserPointsService.Core.Services
         }
 
         /// <summary>
-        /// 获取用户积分 - 缓存问题
+        /// 获取用户积分
         /// </summary>
         public async Task<UserPoints?> GetUserPointsAsync(string userId)
         {
@@ -212,17 +331,26 @@ namespace UserPointsService.Core.Services
             UserPoints? cachedPoints = null;
             lock (_cacheLock)
             {
-                if (_staticPointsCache.TryGetValue(userId, out cachedPoints))
+                if (_staticPointsCache.TryGetValue(userId, out var weakReference))
                 {
-                    // 检查是否过期
-                    if (cachedPoints?.ExpiresAt < DateTime.UtcNow)
+                    if (weakReference.TryGetTarget(out cachedPoints))
                     {
-                        _staticPointsCache.Remove(userId);
-                        cachedPoints = null;
+                        // 检查是否过期
+                        if (cachedPoints.ExpiresAt < DateTime.UtcNow)
+                        {
+                            _staticPointsCache.Remove(userId);
+                            cachedPoints = null;
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _cacheHits);
+                        }
                     }
                     else
                     {
-                        Interlocked.Increment(ref _cacheHits);
+                        // 弱引用已被回收，从缓存中移除
+                        _staticPointsCache.Remove(userId);
+                        Interlocked.Increment(ref _cacheMisses);
                     }
                 }
                 else
@@ -256,10 +384,18 @@ namespace UserPointsService.Core.Services
                 // 检查缓存大小，防止无限增长
                 if (_staticPointsCache.Count >= _cacheOptions.MaxCacheSize)
                 {
-                    var oldestKey = _staticPointsCache.OrderBy(x => x.Value.UpdatedAt).First().Key;
-                    _staticPointsCache.Remove(oldestKey);
+                    // 找到最旧的条目（按更新时间）
+                    var oldestEntry = _staticPointsCache
+                        .Where(kv => kv.Value.TryGetTarget(out var p))
+                        .OrderBy(kv => kv.Value.TryGetTarget(out var p) ? p.UpdatedAt : DateTime.MaxValue)
+                        .FirstOrDefault();
+
+                    if (oldestEntry.Key != null)
+                    {
+                        _staticPointsCache.Remove(oldestEntry.Key);
+                    }
                 }
-                _staticPointsCache[userId] = points;
+                _staticPointsCache[userId] = new WeakReference<UserPoints>(points);
             }
 
             return points;
@@ -292,13 +428,21 @@ namespace UserPointsService.Core.Services
             {
                 lock (_cacheLock)
                 {
-                    if (_staticPointsCache.TryGetValue(e.UserId, out var points))
+                    if (_staticPointsCache.TryGetValue(e.UserId, out var weakReference))
                     {
-                        points.Points += e.RewardPoints;
-                        points.UpdatedAt = DateTime.UtcNow;
-                        points.ExpiresAt = DateTime.UtcNow.Add(_cacheOptions.DefaultExpiry);
+                        if (weakReference.TryGetTarget(out var points))
+                        {
+                            points.Points += e.RewardPoints;
+                            points.UpdatedAt = DateTime.UtcNow;
+                            points.ExpiresAt = DateTime.UtcNow.Add(_cacheOptions.DefaultExpiry);
 
-                        _logger.LogInformation("Updated cached points for user {UserId} after reward", e.UserId);
+                            _logger.LogInformation("Updated cached points for user {UserId} after reward", e.UserId);
+                        }
+                        else
+                        {
+                            // 弱引用已被回收，从缓存中移除
+                            _staticPointsCache.Remove(e.UserId);
+                        }
                     }
                 }
             }
@@ -313,27 +457,35 @@ namespace UserPointsService.Core.Services
             try
             {
                 var now = DateTime.UtcNow;
-                var expiredEntries = new List<string>();
+                var entriesToRemove = new List<string>();
 
                 lock (_cacheLock)
                 {
                     foreach (var entry in _staticPointsCache)
                     {
-                        if (entry.Value.ExpiresAt < now)
+                        if (entry.Value.TryGetTarget(out var points))
                         {
-                            expiredEntries.Add(entry.Key);
+                            if (points.ExpiresAt < now)
+                            {
+                                entriesToRemove.Add(entry.Key);
+                            }
+                        }
+                        else
+                        {
+                            // 弱引用已被回收，也需要移除
+                            entriesToRemove.Add(entry.Key);
                         }
                     }
 
-                    foreach (var key in expiredEntries)
+                    foreach (var key in entriesToRemove)
                     {
                         _staticPointsCache.Remove(key);
                     }
                 }
 
-                if (expiredEntries.Count > 0)
+                if (entriesToRemove.Count > 0)
                 {
-                    _logger.LogInformation("Cleaned up {Count} expired cache entries", expiredEntries.Count);
+                    _logger.LogInformation("Cleaned up {Count} cache entries (expired or recycled)", entriesToRemove.Count);
                 }
             }
             catch (Exception ex)
@@ -346,7 +498,28 @@ namespace UserPointsService.Core.Services
         {
             try
             {
-                PointsUpdated?.Invoke(this, e);
+                lock (_eventLock)
+                {
+                    // 清理已被垃圾回收的订阅者
+                    var deadSubscribers = _pointsUpdatedSubscribers
+                        .Where(kv => !kv.Value.TryGetTarget(out _))
+                        .Select(kv => kv.Key)
+                        .ToList();
+
+                    foreach (var deadSubscriber in deadSubscribers)
+                    {
+                        _pointsUpdatedSubscribers.Remove(deadSubscriber);
+                    }
+
+                    // 触发事件
+                    foreach (var kv in _pointsUpdatedSubscribers)
+                    {
+                        if (kv.Value.TryGetTarget(out var handler))
+                        {
+                            (handler as EventHandler<PointsUpdatedEventArgs>)?.Invoke(this, e);
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -358,7 +531,28 @@ namespace UserPointsService.Core.Services
         {
             try
             {
-                PointsExpired?.Invoke(this, e);
+                lock (_eventLock)
+                {
+                    // 清理已被垃圾回收的订阅者
+                    var deadSubscribers = _pointsExpiredSubscribers
+                        .Where(kv => !kv.Value.TryGetTarget(out _))
+                        .Select(kv => kv.Key)
+                        .ToList();
+
+                    foreach (var deadSubscriber in deadSubscribers)
+                    {
+                        _pointsExpiredSubscribers.Remove(deadSubscriber);
+                    }
+
+                    // 触发事件
+                    foreach (var kv in _pointsExpiredSubscribers)
+                    {
+                        if (kv.Value.TryGetTarget(out var handler))
+                        {
+                            (handler as EventHandler<PointsExpiredEventArgs>)?.Invoke(this, e);
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -381,9 +575,21 @@ namespace UserPointsService.Core.Services
             {
                 if (disposing)
                 {
+                    // 取消订阅事件
+                    _rewardService.RewardGranted -= OnRewardGranted;
 
+                    // 清理事件订阅者
+                    lock (_eventLock)
+                    {
+                        _pointsUpdatedSubscribers.Clear();
+                        _pointsExpiredSubscribers.Clear();
+                    }
+
+                    // 释放定时器
                     _cleanupTimer?.Dispose();
-                    
+
+                    // 释放信号量
+                    _batchSemaphore.Dispose();
                 }
 
                 _disposed = true;
@@ -411,6 +617,18 @@ namespace UserPointsService.Core.Services
                 _staticPointsCache.Clear();
                 _cacheHits = 0;
                 _cacheMisses = 0;
+            }
+        }
+
+        /// <summary>
+        /// 取消所有事件订阅（用于测试）
+        /// </summary>
+        public void UnsubscribeAllEvents()
+        {
+            lock (_eventLock)
+            {
+                _pointsUpdatedSubscribers.Clear();
+                _pointsExpiredSubscribers.Clear();
             }
         }
     }
