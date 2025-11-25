@@ -1,6 +1,8 @@
 ﻿using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Polly;
+using Polly.Retry;
 using UserPointsService.Core.Models;
 using UserPointsService.Core.Models.Events;
 using UserPointsService.Core.Exceptions;
@@ -19,11 +21,12 @@ namespace UserPointsService.Core.Services
         private readonly ILogger<UserPsService> _logger;
         private readonly CacheOptions _cacheOptions;
 
-        // 静态缓存，可能内存泄漏
-        private static readonly Dictionary<string, UserPoints> _staticPointsCache = new Dictionary<string, UserPoints>();
+        // 静态缓存，但跟踪每个实例的条目以避免内存泄漏
+        private static readonly Dictionary<string, (Guid serviceId, UserPoints points)> _pointsCache = new Dictionary<string, (Guid, UserPoints)>();
         private static readonly object _cacheLock = new object();
         private static int _cacheHits = 0;
         private static int _cacheMisses = 0;
+        private readonly Guid _serviceId = Guid.NewGuid();
 
         // 事件订阅，可能内存泄漏
         public event EventHandler<PointsUpdatedEventArgs>? PointsUpdated;
@@ -31,6 +34,8 @@ namespace UserPointsService.Core.Services
 
         private bool _disposed = false;
         private readonly Timer? _cleanupTimer;
+        private AsyncRetryPolicy? _retryPolicy;
+        private AsyncRetryPolicy? _batchRetryPolicy;
 
         public UserPsService(
             IPointsCalculator pointsCalculator,
@@ -51,6 +56,25 @@ namespace UserPointsService.Core.Services
             // 设置定时清理任务
             _cleanupTimer = new Timer(CleanupExpiredPoints, null,
                 TimeSpan.Zero, _cacheOptions.CleanupInterval);
+
+            // 配置重试策略（使用静态方法避免捕获this引用）
+            _retryPolicy = Policy
+                .Handle<HttpRequestException>(ex => ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase))
+                .WaitAndRetryAsync(3, 
+                    retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)),
+                    LogRetryWarning);
+
+            // 配置批量操作重试策略（使用静态方法避免捕获this引用）
+            _batchRetryPolicy = Policy
+                .Handle<RepositoryException>()
+                .WaitAndRetryAsync(2, retryAttempt => TimeSpan.FromSeconds(retryAttempt),
+                    LogRetryWarning);
+        }
+
+        private static void LogRetryWarning(Exception ex, TimeSpan timespan, int retryCount, Context context)
+        {
+            // Static method to avoid capturing 'this' reference
+            Console.WriteLine($"Retry {retryCount} after {timespan.TotalSeconds}s: {ex.Message}");
         }
 
         /// <summary>
@@ -58,12 +82,19 @@ namespace UserPointsService.Core.Services
         /// </summary>
         public async Task<AddPointsResult> AddPointsAsync(string userId, PointsRequest request)
         {
-            
             if (userId == null)
                 throw new ArgumentNullException(nameof(userId));
+            if (string.IsNullOrWhiteSpace(userId))
+                throw new ArgumentException("UserId cannot be empty or whitespace", nameof(userId));
 
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
+
+            if (string.IsNullOrEmpty(request.ActionType))
+                throw new ArgumentException("ActionType cannot be null or empty", nameof(request));
+
+            if (request.Amount < 0)
+                throw new ArgumentException("Amount cannot be negative", nameof(request));
 
             try
             {
@@ -71,9 +102,8 @@ namespace UserPointsService.Core.Services
                     userId, request.ActionType);
 
                 // 外部服务调用 - 网络超时和重试
-                var user = await _userRepository.GetUserAsync(userId);
+                var user = await _retryPolicy!.ExecuteAsync(async () => await _userRepository.GetUserAsync(userId));
 
-                
                 if (user == null)
                 {
                     _logger.LogWarning("User not found: {UserId}", userId);
@@ -87,7 +117,7 @@ namespace UserPointsService.Core.Services
                 }
 
                 //异步操作中的异常处理
-                var pointsToAdd = await _pointsCalculator.CalculatePointsAsync(request);
+                var pointsToAdd = await _retryPolicy.ExecuteAsync(async () => await _pointsCalculator.CalculatePointsAsync(request));
 
                 if (pointsToAdd <= 0)
                 {
@@ -98,7 +128,7 @@ namespace UserPointsService.Core.Services
                 var newBalance = user.CurrentPoints + pointsToAdd;
 
                 // 更新用户积分
-                var updateSuccess = await UpdateUserPointsAsync(userId, newBalance);
+                var updateSuccess = await _retryPolicy.ExecuteAsync(async () => await UpdateUserPointsAsync(userId, newBalance));
                 if (!updateSuccess)
                 {
                     _logger.LogError("Failed to update points for user {UserId}", userId);
@@ -116,7 +146,7 @@ namespace UserPointsService.Core.Services
 
                 lock (_cacheLock)
                 {
-                    _staticPointsCache[userId] = userPoints;
+                    _pointsCache[userId] = (_serviceId, userPoints);
                 }
 
                 // 触发事件
@@ -131,7 +161,6 @@ namespace UserPointsService.Core.Services
                 _logger.LogInformation("Successfully added {Points} points to user {UserId}, new balance: {NewBalance}",
                     pointsToAdd, userId, newBalance);
 
-                // 资源清理问题
                 return new AddPointsResult
                 {
                     Success = true,
@@ -141,14 +170,18 @@ namespace UserPointsService.Core.Services
             }
             catch (HttpRequestException ex) when (ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase))
             {
-                // 需要重试机制
-                _logger.LogWarning(ex, "Timeout while adding points for user {UserId}", userId);
-                return new AddPointsResult { Success = false, Error = "Service timeout, please try again" };
+                _logger.LogWarning(ex, "Timeout while adding points for user {UserId} after retries", userId);
+                return new AddPointsResult { Success = false, Error = "Service timeout, please try again later" };
             }
-            catch (Exception ex)
+            catch (RepositoryException ex)
             {
                 _logger.LogError(ex, "Failed to add points for user {UserId}", userId);
                 return new AddPointsResult { Success = false, Error = ex.Message };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error while adding points for user {UserId}", userId);
+                return new AddPointsResult { Success = false, Error = "An unexpected error occurred" };
             }
         }
 
@@ -160,19 +193,20 @@ namespace UserPointsService.Core.Services
             if (assignments == null || !assignments.Any())
             {
                 return new BatchAddPointsResult
+            {
+                Success = false,
+                Results = new List<AddPointsResult>
                 {
-                    Success = false,
-                    Results = new List<AddPointsResult>
-                    {
-                        new AddPointsResult { Success = false, Error = "No assignments provided" }
-                    }
-                };
+                    new AddPointsResult { Success = false, Error = "No assignments provided" }
+                }
+            };
             }
 
             var results = new List<AddPointsResult>();
-            var tasks = new List<Task<AddPointsResult>>();
 
-            //并发控制缺失
+            // 限制并发数为5，防止数据库连接池耗尽
+            var semaphore = new SemaphoreSlim(5);
+
             foreach (var assignment in assignments)
             {
                 if (assignment?.Request == null || string.IsNullOrEmpty(assignment.UserId))
@@ -185,15 +219,30 @@ namespace UserPointsService.Core.Services
                     continue;
                 }
 
-                tasks.Add(AddPointsAsync(assignment.UserId, assignment.Request));
+                try
+                {
+                    await semaphore.WaitAsync();
+                    var result = await _batchRetryPolicy!.ExecuteAsync(async () => await AddPointsAsync(assignment.UserId, assignment.Request));
+                    results.Add(result);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error processing batch assignment for user {UserId}", assignment.UserId);
+                    results.Add(new AddPointsResult
+                    {
+                        Success = false,
+                        Error = "Batch processing error"
+                    });
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
             }
-
-            var completedTasks = await Task.WhenAll(tasks);
-            results.AddRange(completedTasks);
 
             return new BatchAddPointsResult
             {
-                Success = results.All(r => r.Success),
+                Success = results.All(r => r.Success) && results.Any(),
                 Results = results
             };
         }
@@ -212,12 +261,13 @@ namespace UserPointsService.Core.Services
             UserPoints? cachedPoints = null;
             lock (_cacheLock)
             {
-                if (_staticPointsCache.TryGetValue(userId, out cachedPoints))
+                if (_pointsCache.TryGetValue(userId, out var cacheEntry))
                 {
+                    cachedPoints = cacheEntry.points;
                     // 检查是否过期
-                    if (cachedPoints?.ExpiresAt < DateTime.UtcNow)
+                    if (cachedPoints?.ExpiresAt.HasValue == true && cachedPoints.ExpiresAt.Value < DateTime.UtcNow)
                     {
-                        _staticPointsCache.Remove(userId);
+                        _pointsCache.Remove(userId);
                         cachedPoints = null;
                     }
                     else
@@ -236,8 +286,8 @@ namespace UserPointsService.Core.Services
                 return cachedPoints;
             }
 
-            // 从数据库获取
-            var user = await _userRepository.GetUserAsync(userId);
+            // 从数据库获取 - 增加重试机制
+            var user = await _retryPolicy!.ExecuteAsync(async () => await _userRepository.GetUserAsync(userId));
             if (user == null)
             {
                 return null;
@@ -254,12 +304,12 @@ namespace UserPointsService.Core.Services
             lock (_cacheLock)
             {
                 // 检查缓存大小，防止无限增长
-                if (_staticPointsCache.Count >= _cacheOptions.MaxCacheSize)
+                if (_pointsCache.Count >= _cacheOptions.MaxCacheSize)
                 {
-                    var oldestKey = _staticPointsCache.OrderBy(x => x.Value.UpdatedAt).First().Key;
-                    _staticPointsCache.Remove(oldestKey);
+                    var oldestKey = _pointsCache.OrderBy(x => x.Value.points.UpdatedAt).First().Key;
+                    _pointsCache.Remove(oldestKey);
                 }
-                _staticPointsCache[userId] = points;
+                _pointsCache[userId] = (_serviceId, points);
             }
 
             return points;
@@ -292,11 +342,15 @@ namespace UserPointsService.Core.Services
             {
                 lock (_cacheLock)
                 {
-                    if (_staticPointsCache.TryGetValue(e.UserId, out var points))
+                    if (_pointsCache.TryGetValue(e.UserId, out var cacheEntry))
                     {
+                        var points = cacheEntry.points;
                         points.Points += e.RewardPoints;
                         points.UpdatedAt = DateTime.UtcNow;
                         points.ExpiresAt = DateTime.UtcNow.Add(_cacheOptions.DefaultExpiry);
+
+                        // 更新缓存条目
+                        _pointsCache[e.UserId] = (cacheEntry.serviceId, points);
 
                         _logger.LogInformation("Updated cached points for user {UserId} after reward", e.UserId);
                     }
@@ -317,9 +371,9 @@ namespace UserPointsService.Core.Services
 
                 lock (_cacheLock)
                 {
-                    foreach (var entry in _staticPointsCache)
+                    foreach (var entry in _pointsCache)
                     {
-                        if (entry.Value.ExpiresAt < now)
+                        if (entry.Value.points.ExpiresAt.HasValue && entry.Value.points.ExpiresAt.Value < now)
                         {
                             expiredEntries.Add(entry.Key);
                         }
@@ -327,7 +381,24 @@ namespace UserPointsService.Core.Services
 
                     foreach (var key in expiredEntries)
                     {
-                        _staticPointsCache.Remove(key);
+                        _pointsCache.Remove(key);
+                    }
+
+                    // 防止缓存无限增长，当超过最大缓存大小的150%时清理最旧的条目
+                    if (_pointsCache.Count > _cacheOptions.MaxCacheSize * 1.5)
+                    {
+                        var oldestEntries = _pointsCache
+                            .OrderBy(x => x.Value.points.UpdatedAt)
+                            .Take(_pointsCache.Count - _cacheOptions.MaxCacheSize)
+                            .Select(x => x.Key)
+                            .ToList();
+
+                        foreach (var key in oldestEntries)
+                        {
+                            _pointsCache.Remove(key);
+                        }
+
+                        _logger.LogInformation("Cleaned up {Count} oldest cache entries to reduce cache size", oldestEntries.Count);
                     }
                 }
 
@@ -367,7 +438,7 @@ namespace UserPointsService.Core.Services
         }
 
         /// <summary>
-        /// 需要正确实现Dispose
+        /// 清理资源
         /// </summary>
         public void Dispose()
         {
@@ -381,9 +452,33 @@ namespace UserPointsService.Core.Services
             {
                 if (disposing)
                 {
+                    // 清理事件订阅
+                    _rewardService.RewardGranted -= OnRewardGranted;
 
+                    // 清理定时器
                     _cleanupTimer?.Dispose();
-                    
+
+                    // 清理事件
+                    PointsUpdated = null;
+                    PointsExpired = null;
+
+                    // 清理当前服务实例的缓存条目
+                    lock (_cacheLock)
+                    {
+                        var keysToRemove = _pointsCache
+                            .Where(kv => kv.Value.serviceId == _serviceId)
+                            .Select(kv => kv.Key)
+                            .ToList();
+
+                        foreach (var key in keysToRemove)
+                        {
+                            _pointsCache.Remove(key);
+                        }
+                    }
+
+                    // 清理重试策略（修复内存泄漏）
+                    _retryPolicy = null;
+                    _batchRetryPolicy = null;
                 }
 
                 _disposed = true;
@@ -397,7 +492,7 @@ namespace UserPointsService.Core.Services
         {
             lock (_cacheLock)
             {
-                return (_cacheHits, _cacheMisses, _staticPointsCache.Count);
+                return (_cacheHits, _cacheMisses, _pointsCache.Count);
             }
         }
 
@@ -408,7 +503,7 @@ namespace UserPointsService.Core.Services
         {
             lock (_cacheLock)
             {
-                _staticPointsCache.Clear();
+                _pointsCache.Clear();
                 _cacheHits = 0;
                 _cacheMisses = 0;
             }
