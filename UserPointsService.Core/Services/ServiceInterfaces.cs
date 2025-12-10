@@ -1,4 +1,4 @@
-﻿using UserPointsService.Core.Models;
+using UserPointsService.Core.Models;
 using UserPointsService.Core.Models.Events;
 
 namespace UserPointsService.Core.Services
@@ -41,5 +41,6 @@ namespace UserPointsService.Core.Services
         public TimeSpan DefaultExpiry { get; set; } = TimeSpan.FromMinutes(30);
         public int MaxCacheSize { get; set; } = 10000;
         public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromHours(1);
+        public int MaxConcurrentOperations { get; set; } = 10;
     }
 }
